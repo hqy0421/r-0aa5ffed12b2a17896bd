@@ -31,10 +31,11 @@ type RecoveryReport struct {
 	CheckpointRevision uint64   `json:"checkpoint_revision"`
 	CheckpointOffset   int64    `json:"checkpoint_offset"`
 	ValidLogBytes      int64    `json:"valid_log_bytes"`
+	AppliedEnd         int64    `json:"applied_end"`
+	AppliedSequence    uint64   `json:"applied_sequence"`
 	FramesRead         int      `json:"frames_read"`
 	FramesApplied      int      `json:"frames_applied"`
 	DuplicateFrames    int      `json:"duplicate_frames"`
-	Quarantined        int      `json:"quarantined"`
 	Warnings           []string `json:"warnings,omitempty"`
 }
 

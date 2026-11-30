@@ -38,7 +38,12 @@ func NewReceiver(registry *identity.Registry, clocks *ClockSet) *Receiver {
 	}
 }
 
-func (r *Receiver) Ingest(batch Batch) BatchResult {
+// Resolve classifies a batch against the currently committed receiver state.
+// It never advances the frontier or the duplicate set: a sample may be proposed
+// for acceptance while a later failure still leaves those untouched, so the
+// same batch can be retried and produce the same accepted set. Rejected samples
+// are recorded for diagnostics only, de-duplicated by identity and reason.
+func (r *Receiver) Resolve(batch Batch) BatchResult {
 	result := BatchResult{Node: batch.Node, BatchID: batch.ID}
 	if err := batch.Validate(); err != nil {
 		result.Rejected = append(result.Rejected, Rejected{Reason: RejectInvalid, Detail: err.Error()})
@@ -68,14 +73,14 @@ func (r *Receiver) Ingest(batch Batch) BatchResult {
 		if err != nil {
 			rejected := Rejected{Raw: raw, Reason: RejectClock, Detail: err.Error()}
 			result.Rejected = append(result.Rejected, rejected)
-			r.quarantine = append(r.quarantine, rejected)
+			r.noteQuarantine(rejected)
 			continue
 		}
 		resolved := r.registry.Resolve(raw.Node, raw.CgroupID, calibrated.Time)
 		if resolved.State != identity.Resolved {
 			rejected := Rejected{Raw: raw, Reason: RejectIdentity, Detail: resolved.Reason, Candidates: resolved.Candidates}
 			result.Rejected = append(result.Rejected, rejected)
-			r.quarantine = append(r.quarantine, rejected)
+			r.noteQuarantine(rejected)
 			continue
 		}
 		sample := Sample{
@@ -89,23 +94,50 @@ func (r *Receiver) Ingest(batch Batch) BatchResult {
 			IngestedAt:     r.now(),
 		}
 		result.Accepted = append(result.Accepted, sample)
-		r.seen[id] = struct{}{}
 		if result.FirstAccepted == 0 {
 			result.FirstAccepted = raw.Sequence
 		}
 		result.LastAccepted = raw.Sequence
-		if raw.Sequence > frontier.LastSequence {
-			frontier.LastSequence = raw.Sequence
-			frontier.LastBatch = raw.BatchID
-			frontier.UpdatedAt = r.now()
-		}
 	}
 	result.Complete = batch.Final && result.GapStart == 0 && len(result.Rejected)-result.Duplicate == 0
-	r.frontiers[batch.Node] = frontier
+	return result
+}
+
+// Commit advances the duplicate set and per-node frontier for samples whose
+// log frames are durable and whose derived effects are already applied.
+// Committing the same sample twice is harmless: the frontier only moves
+// forward, so a retried batch cannot double-count CPU or OOM deltas.
+func (r *Receiver) Commit(samples []Sample) {
+	if len(samples) == 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, sample := range samples {
+		id := sample.ID()
+		r.seen[id] = struct{}{}
+		frontier := r.frontiers[sample.Raw.Node]
+		if sample.Raw.Sequence > frontier.LastSequence {
+			frontier.Node = sample.Raw.Node
+			frontier.LastSequence = sample.Raw.Sequence
+			frontier.LastBatch = sample.Raw.BatchID
+			frontier.UpdatedAt = r.now()
+			r.frontiers[sample.Raw.Node] = frontier
+		}
+	}
 	if len(r.seen) > r.maxSeen {
 		r.compactSeen()
 	}
-	return result
+}
+
+func (r *Receiver) noteQuarantine(rejected Rejected) {
+	id := fmt.Sprintf("%s/%s/%d", rejected.Raw.Node, rejected.Raw.BatchID, rejected.Raw.Sequence)
+	for _, existing := range r.quarantine {
+		if fmt.Sprintf("%s/%s/%d", existing.Raw.Node, existing.Raw.BatchID, existing.Raw.Sequence) == id && existing.Reason == rejected.Reason {
+			return
+		}
+	}
+	r.quarantine = append(r.quarantine, rejected)
 }
 
 func (r *Receiver) compactSeen() {

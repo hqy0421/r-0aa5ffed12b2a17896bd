@@ -35,7 +35,11 @@ GET /v1/metrics/pod/{pod-uid}?start=...&end=...&min_coverage=1
 
 ## Persistence and recovery
 
-`samples.mfr` is an append-only v2 frame log with sequence and CRC32C. `state/CURRENT.json` atomically points at a hashed checkpoint. `state/catalog.sqlite` indexes identities and intervals for bounded queries and retention. Startup rejects a truncated log tail; `repair-log --confirm` truncates only to the last verified frame after an operator has recorded the diagnostic. A checkpoint restores identity before delta and aggregate state, then replays frames after its committed offset.
+`samples.mfr` is an append-only v2 frame log with sequence and CRC32C. `state/CURRENT.json` atomically points at a hashed checkpoint. `state/applied.json` records the durable applied watermark: the byte end and sequence of the last frame whose effects are committed. `state/catalog.sqlite` indexes identities and intervals for bounded queries and retention.
+
+A batch commits in three ordered phases: append and fsync every accepted sample frame, apply delta and aggregate effects, then advance the applied watermark and the receiver frontier. The watermark never moves ahead of an applied effect, and a checkpoint's committed offset is taken from that watermark — never from the end of the log — so a checkpoint cannot claim a frame that was never applied.
+
+A retry of the same batch (in-process or after a restart) resumes at the apply phase for frames that are already durable and appends only the endpoints that never became durable; CPU and OOM deltas are therefore never counted twice. A different batch arriving while earlier frames are durable-but-unapplied first completes those frames, so its watermark advance cannot skip them. Startup replays from the applied watermark even when no checkpoint exists yet. Any frame that fails to decode, or any truncated or checksum-damaged tail, blocks startup: the error carries the last verified offset, and `repair-log --confirm` truncates only to that boundary after an operator has recorded the diagnostic. Recovery never silently skips a damaged record.
 
 `examples/fixtures/v1-samples.jsonl` represents the prior name-based millisecond format. Migration resolves a record only when exactly one registered lifetime contains its observed time; ambiguous rows go to the quarantine report instead of being assigned by name.
 

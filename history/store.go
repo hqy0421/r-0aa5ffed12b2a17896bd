@@ -99,7 +99,16 @@ func atomicWrite(path string, payload []byte, mode os.FileMode) error {
 	if err := file.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	// Fsync the containing directory so the rename itself survives a crash; a
+	// checkpoint that is not durable cannot be trusted as a recovery anchor.
+	if dir, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = dir.Sync()
+		dir.Close()
+	}
+	return nil
 }
 
 func (s *Store) Load() (Checkpoint, Manifest, error) {

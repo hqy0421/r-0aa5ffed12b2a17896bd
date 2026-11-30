@@ -41,8 +41,32 @@ type Frame struct {
 	Checksum uint32          `json:"checksum"`
 }
 
+// EndOffset is the byte position immediately after this frame. It is the only
+// safe place to resume appending or to record as an applied prefix.
+func (f Frame) EndOffset() int64 {
+	return f.Offset + int64(frameHeaderSize) + int64(len(f.Payload))
+}
+
+// CorruptTailError reports that the frame log could not be decoded to its full
+// length. ValidOffset is the last byte boundary that held a verified frame; it
+// is preserved so an operator can repair to exactly that point. Open never
+// truncates automatically.
+type CorruptTailError struct {
+	Path        string
+	ValidOffset int64
+	Size        int64
+	Err         error
+}
+
+func (e *CorruptTailError) Error() string {
+	return fmt.Sprintf("frame log %s is not usable: valid offset %d of %d bytes: %v", e.Path, e.ValidOffset, e.Size, e.Err)
+}
+
+func (e *CorruptTailError) Unwrap() error { return e.Err }
+
 type LogPosition struct {
 	Offset   int64  `json:"offset"`
+	End      int64  `json:"end,omitempty"`
 	Sequence uint64 `json:"sequence"`
 	Digest   string `json:"digest"`
 }
@@ -53,6 +77,19 @@ type FrameLog struct {
 	file     *os.File
 	offset   int64
 	sequence uint64
+	poisoned error
+}
+
+// truncateLocked rolls a failed append back to start so the on-disk log ends on
+// a frame boundary that the running process still agrees with.
+func (l *FrameLog) truncateLocked(start int64) error {
+	if err := l.file.Truncate(start); err != nil {
+		return err
+	}
+	if _, err := l.file.Seek(start, io.SeekStart); err != nil {
+		return err
+	}
+	return l.file.Sync()
 }
 
 func OpenFrameLog(path string) (*FrameLog, error) {
@@ -63,19 +100,27 @@ func OpenFrameLog(path string) (*FrameLog, error) {
 	if err != nil {
 		return nil, err
 	}
-	frames, valid, err := scanFrames(file)
-	if err != nil {
+	frames, valid, scanErr := scanFrames(file)
+	// A scan error always leaves `valid` at the last verified frame boundary.
+	// We fall through to the size comparison below so the caller still receives
+	// the preserved offset inside a CorruptTailError instead of a bare error.
+	if scanErr == nil {
+		if stat, statErr := file.Stat(); statErr != nil {
+			file.Close()
+			return nil, statErr
+		} else if stat.Size() != valid {
+			file.Close()
+			return nil, &CorruptTailError{Path: path, ValidOffset: valid, Size: stat.Size(),
+				Err: fmt.Errorf("truncated or corrupt tail at offset %d of %d", valid, stat.Size())}
+		}
+	} else {
+		size := int64(-1)
+		if stat, statErr := file.Stat(); statErr == nil {
+			size = stat.Size()
+		}
 		file.Close()
-		return nil, err
-	}
-	if stat, statErr := file.Stat(); statErr != nil {
-		file.Close()
-		return nil, statErr
-	} else if stat.Size() != valid {
-		// A partial tail is never silently accepted. The caller can explicitly
-		// repair it after recording diagnostics.
-		file.Close()
-		return nil, fmt.Errorf("frame log has truncated or corrupt tail at offset %d of %d", valid, stat.Size())
+		// Never truncate automatically and never accept a partial tail.
+		return nil, &CorruptTailError{Path: path, ValidOffset: valid, Size: size, Err: scanErr}
 	}
 	var seq uint64
 	if len(frames) > 0 {
@@ -107,6 +152,10 @@ func RepairFrameLog(path string) (int64, error) {
 	return valid, nil
 }
 
+// Append writes one frame and fsyncs it before returning. Its returned End is
+// the byte boundary a caller may record as durably appended; effects derived
+// from the frame must be applied and watermarked before that boundary is
+// treated as committed.
 func (l *FrameLog) Append(kind FrameType, value any) (LogPosition, error) {
 	payload, err := json.Marshal(value)
 	if err != nil {
@@ -121,19 +170,25 @@ func (l *FrameLog) Append(kind FrameType, value any) (LogPosition, error) {
 	encoded := encodeFrame(kind, sequence, payload)
 	start := l.offset
 	written, err := l.file.Write(encoded)
+	if err == nil && written != len(encoded) {
+		err = io.ErrShortWrite
+	}
+	if err == nil {
+		err = l.file.Sync()
+	}
 	if err != nil {
-		return LogPosition{}, err
-	}
-	if written != len(encoded) {
-		return LogPosition{}, io.ErrShortWrite
-	}
-	if err := l.file.Sync(); err != nil {
+		// Leave the log at a clean frame boundary so the running process does
+		// not append after a half-written frame. If the rollback itself fails,
+		// poison the log: no further append may proceed until reopened.
+		if rollbackErr := l.truncateLocked(start); rollbackErr != nil {
+			l.poisoned = rollbackErr
+		}
 		return LogPosition{}, err
 	}
 	l.offset += int64(written)
 	l.sequence = sequence
 	digest := sha256.Sum256(encoded)
-	return LogPosition{Offset: start, Sequence: sequence, Digest: fmt.Sprintf("%x", digest[:])}, nil
+	return LogPosition{Offset: start, End: start + int64(written), Sequence: sequence, Digest: fmt.Sprintf("%x", digest[:])}, nil
 }
 
 func encodeFrame(kind FrameType, sequence uint64, payload []byte) []byte {
@@ -218,7 +273,7 @@ func ReadFrames(path string, fromOffset int64) ([]Frame, int64, error) {
 func (l *FrameLog) Position() LogPosition {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return LogPosition{Offset: l.offset, Sequence: l.sequence}
+	return LogPosition{Offset: l.offset, End: l.offset, Sequence: l.sequence}
 }
 
 func (l *FrameLog) Close() error {
